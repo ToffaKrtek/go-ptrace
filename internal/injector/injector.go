@@ -81,18 +81,42 @@ func (inj *Injector) Inject(pid int, shellcode []byte, libPath string) error {
 	return inj.runInjection(t, shellcode, libPath)
 }
 
+// scratchRegion is a block the injection allocated inside the target and must release
+// again before detaching (T42).
+type scratchRegion struct {
+	addr uintptr
+	size int
+	what string
+}
+
 // runInjection performs the allocation, memory writes, and hijack. It assumes the target
 // is already attached and will be detached by the caller.
 func (inj *Injector) runInjection(t Tracer, shellcode []byte, libPath string) error {
 	payload := append([]byte(libPath), 0)
 
-	strAddr, err := t.MmapExec(len(payload))
+	// T42: every region taken from the target is tracked and unmapped on the way out, on
+	// the success path as well as on a partial failure. Nothing keeps a reference into
+	// them afterwards: the shellcode has already returned through its int3 and RIP is back
+	// in the target's own code, and dlopen copies the path string into its link map
+	// (_dl_new_object strdups the name) before it returns.
+	var scratch []scratchRegion
+	alloc := func(size int, what string) (uintptr, error) {
+		addr, err := t.MmapExec(size)
+		if err != nil {
+			return 0, err
+		}
+		scratch = append(scratch, scratchRegion{addr: addr, size: size, what: what})
+		return addr, nil
+	}
+	defer func() { inj.releaseScratch(t, scratch) }()
+
+	strAddr, err := alloc(len(payload), "library path")
 	if err != nil {
 		return fmt.Errorf("mmap for lib path: %w", err)
 	}
 	inj.logf("allocated 0x%x in the target for the library path (%d bytes)", strAddr, len(payload))
 
-	codeAddr, err := t.MmapExec(len(shellcode))
+	codeAddr, err := alloc(len(shellcode), "shellcode")
 	if err != nil {
 		return fmt.Errorf("mmap for shellcode: %w", err)
 	}
@@ -121,6 +145,26 @@ func (inj *Injector) runInjection(t Tracer, shellcode []byte, libPath string) er
 	}
 	inj.logf("dlopen returned handle 0x%x", handle)
 	return nil
+}
+
+// releaseScratch unmaps the regions recorded during an injection (T42). It runs after both
+// a successful and a failed run, while the target is still attached. A failure is logged
+// rather than returned: the outcome of the injection is already decided by then, and a
+// leaked mapping is a leak, not a corrupt target. An address handed out twice is unmapped
+// once, so the T2 guard cannot make us munmap the same region twice.
+func (inj *Injector) releaseScratch(t Tracer, regions []scratchRegion) {
+	done := make(map[uintptr]bool, len(regions))
+	for _, r := range regions {
+		if done[r.addr] {
+			continue
+		}
+		done[r.addr] = true
+		if err := t.Unmap(r.addr, r.size); err != nil {
+			inj.logf("could not release the %s region at 0x%x: %v", r.what, r.addr, err)
+			continue
+		}
+		inj.logf("released the %s region at 0x%x", r.what, r.addr)
+	}
 }
 
 // validateLibPath enforces that the library path is usable inside the target (T29/T30).

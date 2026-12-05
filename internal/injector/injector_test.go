@@ -30,6 +30,14 @@ type mockTracer struct {
 	runErr    error
 	runCalled bool
 	nextAddr  uintptr
+	// T42: regions the injector handed back for release.
+	unmaps   []unmapCall
+	unmapErr error
+}
+
+type unmapCall struct {
+	addr uintptr
+	size int
 }
 
 func (m *mockTracer) Attach() error { return m.attachErr }
@@ -64,6 +72,15 @@ func (m *mockTracer) WriteMem(addr uintptr, data []byte) error {
 }
 
 func (m *mockTracer) ReadMem(addr uintptr, data []byte) error { return nil }
+
+// Unmap records the regions the injector releases (T42).
+func (m *mockTracer) Unmap(addr uintptr, size int) error {
+	if m.unmapErr != nil {
+		return m.unmapErr
+	}
+	m.unmaps = append(m.unmaps, unmapCall{addr: addr, size: size})
+	return nil
+}
 
 func (m *mockTracer) RunShellcode(addr uintptr, arg uintptr) (uint64, error) {
 	m.runCalled = true
@@ -167,4 +184,65 @@ func TestInjector_SilentByDefault(t *testing.T) {
 	inj := &Injector{Tracer: &mockTracer{runRet: 1}}
 	assert.Nil(t, inj.Logf)
 	assert.NoError(t, inj.Inject(1234, []byte{0xcc}, "/tmp/lib.so"))
+}
+
+// T42: a successful injection must release both scratch regions it allocated.
+func TestInjector_ReleasesScratchOnSuccess(t *testing.T) {
+	sc := []byte{0xcc, 0xcc}
+	mock := &mockTracer{runRet: 0x1234}
+	inj := &Injector{Tracer: mock}
+	assert.NoError(t, inj.Inject(1234, sc, "/tmp/lib.so"))
+
+	if assert.Len(t, mock.unmaps, 2, "both scratch regions must be released (T42)") {
+		// The path region holds libPath+NUL, the shellcode region holds the shellcode.
+		assert.Equal(t, mock.writes[0].addr, mock.unmaps[0].addr)
+		assert.Equal(t, len("/tmp/lib.so")+1, mock.unmaps[0].size)
+		assert.Equal(t, mock.writes[1].addr, mock.unmaps[1].addr)
+		assert.Equal(t, len(sc), mock.unmaps[1].size)
+	}
+}
+
+// T42: a partially failed injection must not leave scratch regions behind either.
+func TestInjector_ReleasesScratchOnFailure(t *testing.T) {
+	mock := &mockTracer{writeErr: errors.New("EIO")}
+	inj := &Injector{Tracer: mock}
+	err := inj.Inject(1234, []byte{0xcc}, "/tmp/lib.so")
+	assert.Error(t, err)
+	assert.Len(t, mock.unmaps, 2, "regions allocated before the failure must still be released")
+	assert.True(t, mock.detachCall)
+}
+
+// T42: the region freed for the dlopen-NULL case must be released too.
+func TestInjector_ReleasesScratchWhenDlopenFails(t *testing.T) {
+	mock := &mockTracer{runRet: 0}
+	inj := &Injector{Tracer: mock}
+	err := inj.Inject(1234, []byte{0xcc}, "/tmp/lib.so")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "dlopen returned NULL")
+	assert.Len(t, mock.unmaps, 2)
+}
+
+// T2/T42: when both allocations collide there is only one region, so it must be unmapped
+// once — a second munmap of the same address would fail with ENOMEM for no reason.
+func TestInjector_ReleasesScratchOncePerAddress(t *testing.T) {
+	mock := &mockTracer{mmapAddr: 0x7f00001000, runRet: 1}
+	inj := &Injector{Tracer: mock}
+	err := inj.Inject(1234, []byte{0xcc}, "/tmp/lib.so")
+	assert.Error(t, err)
+	assert.Len(t, mock.unmaps, 1, "a shared address must be released once")
+}
+
+// T42: a failed release must not turn a successful injection into an error, but it has to
+// be visible in the log.
+func TestInjector_UnmapFailureIsNotFatal(t *testing.T) {
+	mock := &mockTracer{runRet: 0x1234, unmapErr: errors.New("EINVAL")}
+	var lines []string
+	inj := &Injector{Tracer: mock, Logf: func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}}
+
+	assert.NoError(t, inj.Inject(1234, []byte{0xcc}, "/tmp/lib.so"),
+		"a leaked mapping must not invalidate a successful dlopen")
+	assert.Empty(t, mock.unmaps)
+	assert.Contains(t, strings.Join(lines, "\n"), "could not release")
 }

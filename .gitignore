@@ -31,3 +31,21 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Binaries built at the repo root by `go build ./...` or ad-hoc runs. They are tracked in
+# this repo's history, so removing them from the index is a separate, deliberate step:
+#   git rm --cached cli go-ptrace
+/cli
+/go-ptrace
+
+# Compiled e2e/example targets (the .c sources are tracked, the binaries are not)
+/examples/targets/multithread
+/examples/targets/*.out
+
+# Scenario run artifacts: each run.sh builds its target+payload into a local .build/ dir
+# (the .c sources, run.sh and README.md are tracked, the build output is not)
+/examples/scenarios/*/.build/
+
+# Bytecode left behind by the Python targets (06-live-service, 07-sigpipe-hotfix)
+__pycache__/
+*.pyc

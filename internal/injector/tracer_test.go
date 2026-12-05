@@ -35,6 +35,11 @@ type setOptCall struct {
 	opts int
 }
 
+type killCall struct {
+	pid int
+	sig int
+}
+
 type mockSysCalls struct {
 	tids    []int
 	tidsErr error
@@ -46,9 +51,12 @@ type mockSysCalls struct {
 	scope     int
 	scopeErr  error
 
-	attachErr       map[int]error
-	attachCalls     []int
+	seizeErr        map[int]error
+	seizeCalls      []int
+	interruptErr    map[int]error
+	interruptCalls  []int
 	detachCalls     []int
+	detachErr       map[int]error
 	setOptionsCalls []setOptCall
 
 	waitStatuses []unix.WaitStatus
@@ -71,11 +79,25 @@ type mockSysCalls struct {
 	pokeShort bool
 	contCalls []contCall
 	contErr   error
+	killCalls []killCall
 }
 
-func (m *mockSysCalls) PtraceAttach(pid int) error {
-	m.attachCalls = append(m.attachCalls, pid)
-	if e, ok := m.attachErr[pid]; ok {
+func (m *mockSysCalls) Kill(pid int, sig int) error {
+	m.killCalls = append(m.killCalls, killCall{pid: pid, sig: sig})
+	return nil
+}
+
+func (m *mockSysCalls) PtraceSeize(pid int) error {
+	m.seizeCalls = append(m.seizeCalls, pid)
+	if e, ok := m.seizeErr[pid]; ok {
+		return e
+	}
+	return nil
+}
+
+func (m *mockSysCalls) PtraceInterrupt(pid int) error {
+	m.interruptCalls = append(m.interruptCalls, pid)
+	if e, ok := m.interruptErr[pid]; ok {
 		return e
 	}
 	return nil
@@ -83,6 +105,9 @@ func (m *mockSysCalls) PtraceAttach(pid int) error {
 
 func (m *mockSysCalls) PtraceDetach(pid int) error {
 	m.detachCalls = append(m.detachCalls, pid)
+	if e, ok := m.detachErr[pid]; ok {
+		return e
+	}
 	return nil
 }
 
@@ -181,11 +206,45 @@ func (m *mockSysCalls) PtraceCont(pid int, sig int) error {
 	return m.contErr
 }
 
+// esrchOnceMock makes the first PTRACE_DETACH of each tid fail with ESRCH — exactly what
+// the kernel does for a seized thread that is still running — and reports a group-stop to
+// the wait that follows the retry's PTRACE_INTERRUPT (T28).
+type esrchOnceMock struct {
+	*mockSysCalls
+	detried map[int]bool
+}
+
+func (e *esrchOnceMock) PtraceDetach(pid int) error {
+	err := e.mockSysCalls.PtraceDetach(pid) // keep the refused call recorded too
+	if e.detried == nil {
+		e.detried = map[int]bool{}
+	}
+	if !e.detried[pid] {
+		e.detried[pid] = true
+		return unix.ESRCH
+	}
+	return err
+}
+
+func (e *esrchOnceMock) PtraceInterrupt(pid int) error {
+	e.mockSysCalls.waitStatuses = []unix.WaitStatus{groupStopStatus(unix.SIGTRAP)}
+	return e.mockSysCalls.PtraceInterrupt(pid)
+}
+
 // --- wait-status builders ---
 
+// stoppedStatus is a plain signal-delivery-stop: no PTRACE_EVENT_* bits.
 func stoppedStatus(sig unix.Signal) unix.WaitStatus {
 	return unix.WaitStatus((uint32(sig) << 8) | 0x7f)
 }
+
+// groupStopStatus is a ptrace group-stop: PTRACE_EVENT_STOP in the high bytes of the wait
+// status. That is how the seize model reports the stop produced by PTRACE_INTERRUPT
+// (SIGTRAP) and the SIGSTOP group-stop of an already-stopped target (T28).
+func groupStopStatus(sig unix.Signal) unix.WaitStatus {
+	return unix.WaitStatus((uint32(unix.PTRACE_EVENT_STOP) << 16) | (uint32(sig) << 8) | 0x7f)
+}
+
 func exitedStatus(code int) unix.WaitStatus          { return unix.WaitStatus(uint32(code) << 8) }
 func signaledStatus(sig unix.Signal) unix.WaitStatus { return unix.WaitStatus(uint32(sig)) }
 
@@ -205,17 +264,21 @@ func attachedPtracer(mock *mockSysCalls) *ptracer {
 	}
 }
 
-// T13/T8/T9: Attach must stop every LWP and wait for each group-stop.
+// T13/T8/T9/T28: Attach must seize every LWP, interrupt every LWP, and wait for each
+// group-stop. T40: each wait must target the tid it is waiting for — waiting on the leader
+// for another thread's stop can never succeed.
 func TestPtracer_Attach_StopsAllLWPs(t *testing.T) {
 	mock := &mockSysCalls{
 		tids:           []int{1234, 1235, 1236},
-		waitStatuses:   []unix.WaitStatus{stoppedStatus(unix.SIGSTOP), stoppedStatus(unix.SIGSTOP), stoppedStatus(unix.SIGSTOP)},
+		waitStatuses:   []unix.WaitStatus{groupStopStatus(unix.SIGTRAP), groupStopStatus(unix.SIGTRAP), groupStopStatus(unix.SIGTRAP)},
 		getRegsDefault: unix.PtraceRegs{Rip: 0x400000},
 	}
 	p := &ptracer{pid: 1234, sys: mock}
 	err := p.Attach()
 	assert.NoError(t, err)
-	assert.Equal(t, []int{1234, 1235, 1236}, mock.attachCalls, "must attach to every LWP")
+	assert.Equal(t, []int{1234, 1235, 1236}, mock.seizeCalls, "must seize every LWP")
+	assert.Equal(t, []int{1234, 1235, 1236}, mock.interruptCalls, "must interrupt every LWP (T28)")
+	assert.Equal(t, []int{1234, 1235, 1236}, waitPids(mock), "must wait on each tid, not the leader (T40)")
 	assert.Len(t, mock.setOptionsCalls, 3, "must set EXITKILL on every LWP (T15)")
 	for _, so := range mock.setOptionsCalls {
 		assert.Equal(t, unix.PTRACE_O_EXITKILL, so.opts)
@@ -224,18 +287,84 @@ func TestPtracer_Attach_StopsAllLWPs(t *testing.T) {
 	assert.NotNil(t, p.savedRegs)
 }
 
-// T14: on a failed attach, already-attached LWPs must be rolled back.
-func TestPtracer_Attach_RollbackOnFailure(t *testing.T) {
+// waitPids collapses the recorded Wait4 calls to the pids they waited on.
+func waitPids(mock *mockSysCalls) []int {
+	pids := make([]int, 0, len(mock.waitCalls))
+	for _, c := range mock.waitCalls {
+		pids = append(pids, c.pid)
+	}
+	return pids
+}
+
+// T28: all threads must be seized before any of them is interrupted, so no thread can run
+// while we are still trying to take ownership of the others.
+func TestPtracer_Attach_SeizesBeforeInterrupting(t *testing.T) {
 	mock := &mockSysCalls{
-		tids:         []int{1234, 1235},
-		attachErr:    map[int]error{1235: unix.EPERM},
-		waitStatuses: []unix.WaitStatus{stoppedStatus(unix.SIGSTOP)},
+		tids:         []int{1234, 1235, 1236},
+		waitStatuses: []unix.WaitStatus{groupStopStatus(unix.SIGTRAP), groupStopStatus(unix.SIGTRAP), groupStopStatus(unix.SIGTRAP)},
 	}
 	p := &ptracer{pid: 1234, sys: mock}
+	assert.NoError(t, p.Attach())
+	assert.Equal(t, []int{1234, 1235, 1236}, mock.seizeCalls)
+	assert.Equal(t, []int{1234, 1235, 1236}, mock.interruptCalls)
+}
+
+// T28: a thread that reports its own signal before the interrupt lands must get that
+// signal back; the wait continues until the real group-stop shows up.
+func TestPtracer_Attach_HandsBackForeignSignalStop(t *testing.T) {
+	mock := &mockSysCalls{
+		tids: []int{1234},
+		waitStatuses: []unix.WaitStatus{
+			stoppedStatus(unix.SIGWINCH), // signal-delivery-stop, not our stop
+			groupStopStatus(unix.SIGTRAP),
+		},
+	}
+	p := &ptracer{pid: 1234, sys: mock}
+	assert.NoError(t, p.Attach())
+	assert.Equal(t, []contCall{{pid: 1234, sig: int(unix.SIGWINCH)}}, mock.contCalls,
+		"the target's own signal must be reinjected, not swallowed")
+	assert.NoError(t, p.Detach())
+}
+
+// A thread that was already SIGSTOP'ed before we seized it reports a SIGSTOP group-stop;
+// that is a successful stop too (T28).
+func TestPtracer_Attach_AcceptsSigstopGroupStop(t *testing.T) {
+	mock := &mockSysCalls{
+		tids:         []int{1234},
+		waitStatuses: []unix.WaitStatus{groupStopStatus(unix.SIGSTOP)},
+	}
+	p := &ptracer{pid: 1234, sys: mock}
+	assert.NoError(t, p.Attach())
+	assert.True(t, p.attached)
+	assert.NoError(t, p.Detach())
+}
+
+// T14: on a failed attach, already-seized LWPs must be rolled back.
+func TestPtracer_Attach_RollbackOnFailure(t *testing.T) {
+	mock := &mockSysCalls{
+		tids:     []int{1234, 1235},
+		seizeErr: map[int]error{1235: unix.EPERM},
+	}
+	p := &ptracer{pid: 1234, sys: mock, waitTimeout: time.Second}
 	err := p.Attach()
 	assert.Error(t, err)
-	assert.Contains(t, mock.detachCalls, 1234, "must detach the tid we already stopped")
+	assert.ErrorIs(t, err, unix.EPERM)
+	assert.NotContains(t, mock.interruptCalls, 1235, "a thread we failed to seize must not be interrupted")
+	assert.Contains(t, mock.detachCalls, 1234, "must detach the tid we already seized")
 	assert.False(t, p.attached)
+}
+
+// T28: the kernel only accepts PTRACE_DETACH from a ptrace-stop. A thread that was seized
+// but never stopped answers ESRCH, so detachAll must interrupt it, wait for the stop and
+// retry — otherwise the thread stays ours until the tracer process dies.
+func TestPtracer_Detach_RetriesAfterEsrch(t *testing.T) {
+	mock := &mockSysCalls{}
+	p := attachedPtracer(mock)
+	p.sys = &esrchOnceMock{mockSysCalls: mock}
+	err := p.Detach()
+	assert.NoError(t, err)
+	assert.Contains(t, mock.interruptCalls, 1234, "must interrupt a thread that refused to detach (T28)")
+	assert.GreaterOrEqual(t, len(mock.detachCalls), 2, "must retry the detach after the stop")
 }
 
 func TestPtracer_Attach_EmptyTIDs(t *testing.T) {
@@ -348,6 +477,59 @@ func TestPtracer_MmapExec_NotAttached(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// T42: Unmap runs a remote munmap so the scratch regions do not stay in the target.
+func TestPtracer_Unmap_CallsRemoteMunmap(t *testing.T) {
+	mock := &mockSysCalls{
+		maps:         sampleMaps,
+		peekData:     []byte{0, 0, 0, 0, 0, 0, 0, 0},
+		waitStatuses: []unix.WaitStatus{stoppedStatus(unix.SIGTRAP)},
+		getRegsQueue: []unix.PtraceRegs{
+			{Rip: 0x400000, Rax: 0x999}, // orig before hijack
+			{Rax: 0},                    // munmap returns 0
+		},
+	}
+	p := attachedPtracer(mock)
+
+	assert.NoError(t, p.Unmap(0x7f00001000, 100))
+
+	if assert.GreaterOrEqual(t, len(mock.setRegsCalls), 1) {
+		setup := mock.setRegsCalls[0]
+		assert.Equal(t, uint64(unix.SYS_MUNMAP), setup.Rax)
+		assert.Equal(t, uint64(0x7f00001000), setup.Rdi, "arg0 must be the region address")
+		assert.Equal(t, uint64(4096), setup.Rsi, "size must be page-rounded like MmapExec rounds it")
+		assert.Equal(t, ^uint64(0), setup.Orig_rax, "syscall-restart guard must stay in place")
+	}
+	assert.Equal(t, uint64(0x999), mock.setRegsCalls[len(mock.setRegsCalls)-1].Rax,
+		"registers must be restored after the remote syscall")
+}
+
+// T42: munmap reports failure as -errno, which must surface as an error.
+func TestPtracer_Unmap_SyscallError(t *testing.T) {
+	mock := &mockSysCalls{
+		maps:         sampleMaps,
+		peekData:     []byte{0, 0, 0, 0, 0, 0, 0, 0},
+		waitStatuses: []unix.WaitStatus{stoppedStatus(unix.SIGTRAP)},
+		getRegsQueue: []unix.PtraceRegs{
+			{Rip: 0x400000},
+			{Rax: negErrno(unix.EINVAL)},
+		},
+	}
+	p := attachedPtracer(mock)
+	err := p.Unmap(0x7f00001000, 4096)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "munmap")
+	assert.ErrorIs(t, err, unix.EINVAL)
+}
+
+func TestPtracer_Unmap_InvalidArguments(t *testing.T) {
+	p := attachedPtracer(&mockSysCalls{maps: sampleMaps})
+	assert.Error(t, p.Unmap(0x7f00001000, 0))
+	assert.Error(t, p.Unmap(0x7f00001000, -1))
+
+	notAttached := &ptracer{pid: 1234, sys: &mockSysCalls{}}
+	assert.Error(t, notAttached.Unmap(0x7f00001000, 4096))
+}
+
 // RunShellcode: hijack RIP, capture RAX, restore registers.
 func TestPtracer_RunShellcode_Success(t *testing.T) {
 	mock := &mockSysCalls{
@@ -383,6 +565,9 @@ func TestPtracer_RunShellcode_TargetDied(t *testing.T) {
 		{"segv", signaledStatus(unix.SIGSEGV), "signal"},
 		{"exit", exitedStatus(3), "exited"},
 		{"wrong-stop", stoppedStatus(unix.SIGSTOP), "unexpected stop"},
+		// T28: a group-stop also reads WSTOPSIG=SIGTRAP, but it means "this thread is
+		// stopped", not "the shellcode trapped" — reading RAX there would be nonsense.
+		{"group-stop", groupStopStatus(unix.SIGTRAP), "group-stop"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := &mockSysCalls{
@@ -408,6 +593,24 @@ func TestPtracer_RunShellcode_NotAttached(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// T28: when the injected code never traps, the tracer must pull the target back out of it
+// with PTRACE_INTERRUPT before writing the registers back, instead of leaving the process
+// running with our RIP.
+func TestPtracer_RunShellcode_TimedOutRegainsControl(t *testing.T) {
+	mock := &mockSysCalls{waitNoChild: true, getRegsDefault: unix.PtraceRegs{Rip: 0x400000, Rsp: 0x7ffffff00000}}
+	p := attachedPtracer(mock)
+	p.waitTimeout = 40 * time.Millisecond
+
+	_, err := p.RunShellcode(0x7f00002000, 0x7f00001000)
+	assert.Error(t, err)
+	assert.True(t, isWaitTimeout(err), "the failure must be recognisable as a timeout")
+	assert.Contains(t, mock.interruptCalls, 1234, "must interrupt a target wedged inside the shellcode (T28)")
+	// The registers must still be handed back to the target.
+	if assert.NotEmpty(t, mock.setRegsCalls) {
+		assert.Equal(t, uint64(0x400000), mock.setRegsCalls[len(mock.setRegsCalls)-1].Rip)
+	}
+}
+
 // T19: a short poke must be reported as an error.
 func TestPtracer_WriteMem_PartialWrite(t *testing.T) {
 	mock := &mockSysCalls{pokeShort: true}
@@ -430,7 +633,7 @@ func TestPtracer_WriteReadMem(t *testing.T) {
 func TestPtracer_Attach_DoubleAttach(t *testing.T) {
 	mock := &mockSysCalls{
 		tids:         []int{1234},
-		waitStatuses: []unix.WaitStatus{stoppedStatus(unix.SIGSTOP)},
+		waitStatuses: []unix.WaitStatus{groupStopStatus(unix.SIGTRAP)},
 	}
 	p := &ptracer{pid: 1234, sys: mock}
 	assert.NoError(t, p.Attach())
@@ -472,7 +675,7 @@ func TestErrnoHelpers(t *testing.T) {
 func TestPtracer_AttachDetach_PinsOSThread(t *testing.T) {
 	mock := &mockSysCalls{
 		tids:         []int{1234, 1235},
-		waitStatuses: []unix.WaitStatus{stoppedStatus(unix.SIGSTOP), stoppedStatus(unix.SIGSTOP)},
+		waitStatuses: []unix.WaitStatus{groupStopStatus(unix.SIGTRAP), groupStopStatus(unix.SIGTRAP)},
 	}
 	p := &ptracer{pid: 1234, sys: mock, waitTimeout: time.Second}
 
@@ -496,7 +699,7 @@ func TestPtracer_AttachFailure_ReleasesOSThread(t *testing.T) {
 func TestPtracer_Detach_DoesNotUnlockTwice(t *testing.T) {
 	mock := &mockSysCalls{
 		tids:         []int{1234},
-		waitStatuses: []unix.WaitStatus{stoppedStatus(unix.SIGSTOP)},
+		waitStatuses: []unix.WaitStatus{groupStopStatus(unix.SIGTRAP)},
 	}
 	p := &ptracer{pid: 1234, sys: mock, waitTimeout: time.Second}
 	assert.NoError(t, p.Attach())
@@ -532,7 +735,7 @@ func TestPtracer_Wait_TimesOut(t *testing.T) {
 func TestPtracer_Wait_BlocksWhenTimeoutDisabled(t *testing.T) {
 	mock := &mockSysCalls{
 		tids:         []int{1234},
-		waitStatuses: []unix.WaitStatus{stoppedStatus(unix.SIGSTOP)},
+		waitStatuses: []unix.WaitStatus{groupStopStatus(unix.SIGTRAP)},
 	}
 	p := &ptracer{pid: 1234, sys: mock} // waitTimeout zero => blocking
 	assert.NoError(t, p.Attach())
@@ -563,7 +766,7 @@ func TestPtracer_Attach_Precheck(t *testing.T) {
 			err := p.Attach()
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantSub)
-			assert.Empty(t, mock.attachCalls, "must not attempt PTRACE_ATTACH when the precheck fails")
+			assert.Empty(t, mock.seizeCalls, "must not attempt PTRACE_SEIZE when the precheck fails")
 			assert.False(t, p.osThreadLocked, "a rejected attach must release the thread pin")
 		})
 	}
@@ -575,7 +778,7 @@ func TestPtracer_Attach_Precheck_NoSuchProcess(t *testing.T) {
 	err := p.Attach()
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "does not exist")
-	assert.Empty(t, mock.attachCalls)
+	assert.Empty(t, mock.seizeCalls)
 }
 
 // An unreadable status proves nothing: attach must still be attempted.
@@ -583,21 +786,21 @@ func TestPtracer_Attach_Precheck_StatusUnreadableProceeds(t *testing.T) {
 	mock := &mockSysCalls{
 		statusErr:    unix.EACCES,
 		tids:         []int{1234},
-		waitStatuses: []unix.WaitStatus{stoppedStatus(unix.SIGSTOP)},
+		waitStatuses: []unix.WaitStatus{groupStopStatus(unix.SIGTRAP)},
 	}
 	p := &ptracer{pid: 1234, sys: mock, waitTimeout: DefaultWaitTimeout}
 	assert.NoError(t, p.Attach())
-	assert.Equal(t, []int{1234}, mock.attachCalls)
+	assert.Equal(t, []int{1234}, mock.seizeCalls)
 	assert.NoError(t, p.Detach())
 }
 
 // T31: EPERM on attach must name the Yama scope while keeping the errno matchable.
 func TestPtracer_Attach_EPERM_MentionsPtraceScope(t *testing.T) {
 	mock := &mockSysCalls{
-		tids:      []int{1234},
-		attachErr: map[int]error{1234: unix.EPERM},
-		status:    []byte("Name:\tsleep\nState:\tS (sleeping)\nTracerPid:\t0\n"),
-		scope:     1,
+		tids:     []int{1234},
+		seizeErr: map[int]error{1234: unix.EPERM},
+		status:   []byte("Name:\tsleep\nState:\tS (sleeping)\nTracerPid:\t0\n"),
+		scope:    1,
 	}
 	p := &ptracer{pid: 1234, sys: mock, waitTimeout: DefaultWaitTimeout}
 	err := p.Attach()
@@ -608,8 +811,8 @@ func TestPtracer_Attach_EPERM_MentionsPtraceScope(t *testing.T) {
 
 func TestPtracer_Attach_ESRCH_Explained(t *testing.T) {
 	mock := &mockSysCalls{
-		tids:      []int{1234},
-		attachErr: map[int]error{1234: unix.ESRCH},
+		tids:     []int{1234},
+		seizeErr: map[int]error{1234: unix.ESRCH},
 	}
 	p := &ptracer{pid: 1234, sys: mock, waitTimeout: DefaultWaitTimeout}
 	err := p.Attach()

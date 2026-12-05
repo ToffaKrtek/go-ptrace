@@ -28,7 +28,10 @@ const (
 // sysCalls is the low-level seam the ptracer depends on. Everything that touches the
 // kernel or /proc goes through it, so the ptracer can be unit-tested against a mock.
 type sysCalls interface {
-	PtraceAttach(pid int) error
+	// PtraceSeize attaches as the tracer of a thread without stopping it (PTRACE_SEIZE).
+	PtraceSeize(pid int) error
+	// PtraceInterrupt asks a seized thread to enter a ptrace group-stop (PTRACE_INTERRUPT).
+	PtraceInterrupt(pid int) error
 	PtraceDetach(pid int) error
 	PtracePeekData(pid int, addr uintptr, out []byte) (int, error)
 	PtracePeekText(pid int, addr uintptr, out []byte) (int, error)
@@ -39,6 +42,9 @@ type sysCalls interface {
 	PtraceCont(pid int, sig int) error
 	PtraceSetOptions(pid int, options int) error
 	Wait4(pid int, status *unix.WaitStatus, options int, rusage *unix.Rusage) (int, error)
+	// Kill sends sig to the target (used to lift an external job-control stop with
+	// SIGCONT and to restore it with SIGSTOP, T41).
+	Kill(pid int, sig int) error
 	ListTIDs(pid int) ([]int, error)
 	ReadMaps(pid int) ([]byte, error)
 	// ReadStatus returns the contents of /proc/<pid>/status.
@@ -55,6 +61,8 @@ type Tracer interface {
 	Attach() error
 	Detach() error
 	MmapExec(size int) (uintptr, error)
+	// Unmap releases a region previously returned by MmapExec (T42).
+	Unmap(addr uintptr, size int) error
 	WriteMem(addr uintptr, data []byte) error
 	ReadMem(addr uintptr, data []byte) error
 	RunShellcode(addr uintptr, arg uintptr) (uint64, error)
@@ -70,6 +78,7 @@ type ptracer struct {
 	osThreadLocked bool
 	gateAddr       uintptr
 	gateBackup     []byte
+	jobStopped     bool // T41: target was externally SIGSTOP'ed when we attached
 }
 
 // DefaultWaitTimeout bounds how long the tracer waits for a wait4 event before giving up
@@ -95,15 +104,23 @@ func NewTracer(pid int, opts ...TracerOption) Tracer {
 	return p
 }
 
-// Attach stops every LWP of the target (T13), waits for each to report a group-stop
-// (T8/T9), enables PTRACE_O_EXITKILL so the target is killed if we die (T15), and
-// snapshots the leader's registers for later restoration.
+// Attach takes control of every LWP of the target (T13) using the PTRACE_SEIZE model
+// (T28): seize each thread without disturbing it, ask each to stop with PTRACE_INTERRUPT,
+// then wait for every group-stop (T8/T9). Once all LWPs are in ptrace-stop it arms
+// PTRACE_O_EXITKILL so the target dies if we die (T15), and snapshots the leader's
+// registers for later restoration.
 //
-// T27: ptrace is thread-bound — a tracee is attached to the OS thread that called
-// PTRACE_ATTACH, and PTRACE_SETOPTIONS / SETREGS / CONT on it are only valid from that
-// same thread. LockOSThread pins the calling goroutine to one OS thread for the whole
-// session; Detach releases it. Attach and Detach must therefore run on the same
-// goroutine — Injector always defers Detach immediately after Attach.
+// Why SEIZE instead of ATTACH: PTRACE_ATTACH stops a thread by queueing a real SIGSTOP,
+// which the target may block, ignore or outlive — the tracer then waits for a stop that
+// never arrives, and the process is left with a stray signal pending. SEIZE injects no
+// signal at all, and PTRACE_INTERRUPT produces a ptrace group-stop that is reported with
+// PTRACE_EVENT_STOP, which is what distinguishes it from a target's own signal stop.
+//
+// T27: ptrace is thread-bound — a tracee is owned by the OS thread that seized it, and
+// PTRACE_SETOPTIONS / SETREGS / CONT on it are only valid from that same thread.
+// LockOSThread pins the calling goroutine to one OS thread for the whole session; Detach
+// releases it. Attach and Detach must therefore run on the same goroutine — Injector
+// always defers Detach immediately after Attach.
 func (p *ptracer) Attach() error {
 	if p.attached {
 		return errors.New("already attached")
@@ -129,26 +146,16 @@ func (p *ptracer) attachAll() error {
 	if len(tids) == 0 {
 		return fmt.Errorf("no threads found for pid %d", p.pid)
 	}
-
-	var stopErr error
-	for _, tid := range tids {
-		if err := p.sys.PtraceAttach(tid); err != nil {
-			stopErr = fmt.Errorf("attach tid %d: %w", tid, p.annotateAttachError(tid, err))
-			break
-		}
-		if err := p.waitStop(tid); err != nil {
-			stopErr = fmt.Errorf("wait stop tid %d: %w", tid, err)
-			break
-		}
-	}
+	// Recorded before the first request so detachAll can release whatever we grabbed.
 	p.tids = tids
 
-	if stopErr != nil {
+	if err := p.seizeAndStop(tids); err != nil {
 		p.detachAll()
-		return stopErr
+		return err
 	}
 
-	// EXITKILL is best-effort per tracee; a failure here is not fatal to correctness.
+	// EXITKILL is only accepted while the tracee is in ptrace-stop, hence after the
+	// stops above; it stays best-effort per tracee and is not fatal to correctness.
 	for _, tid := range tids {
 		_ = p.sys.PtraceSetOptions(tid, unix.PTRACE_O_EXITKILL)
 	}
@@ -163,6 +170,30 @@ func (p *ptracer) attachAll() error {
 	return nil
 }
 
+// seizeAndStop seizes every LWP first and only then asks them to stop (T28). Seizing all
+// threads before the first interrupt matters: with ATTACH a thread could keep running
+// between "SIGSTOP queued" and "SIGSTOP noticed", and a thread created in that window is
+// missed. Both requests are per-tid, so a failure leaves the already-seized threads
+// traceable by us and detachable by detachAll.
+func (p *ptracer) seizeAndStop(tids []int) error {
+	for _, tid := range tids {
+		if err := p.sys.PtraceSeize(tid); err != nil {
+			return fmt.Errorf("seize tid %d: %w", tid, p.annotatePtraceError(tid, err))
+		}
+	}
+	for _, tid := range tids {
+		if err := p.sys.PtraceInterrupt(tid); err != nil {
+			return fmt.Errorf("interrupt tid %d: %w", tid, p.annotatePtraceError(tid, err))
+		}
+	}
+	for _, tid := range tids {
+		if err := p.waitGroupStop(tid); err != nil {
+			return fmt.Errorf("wait stop tid %d: %w", tid, err)
+		}
+	}
+	return nil
+}
+
 // unlockOSThread releases the OS-thread pin taken by Attach, at most once.
 func (p *ptracer) unlockOSThread() {
 	if p.osThreadLocked {
@@ -174,6 +205,9 @@ func (p *ptracer) unlockOSThread() {
 // Detach restores the syscall gate bytes and the leader's registers, then releases all
 // LWPs. It is safe to call after a partial failure (T14) and must run on the same
 // goroutine as Attach so the thread pin (T27) is released on the right thread.
+//
+// T41: if the target was externally SIGSTOP'ed, we wake it with SIGCONT to perform the
+// injection; restore the stopped state so the target is left the way we found it.
 func (p *ptracer) Detach() error {
 	if !p.attached {
 		return errors.New("not attached")
@@ -181,16 +215,30 @@ func (p *ptracer) Detach() error {
 	p.rollback()
 	err := p.detachAll()
 	p.unlockOSThread()
+	if p.jobStopped {
+		_ = p.sys.Kill(p.pid, int(unix.SIGSTOP))
+	}
 	return err
 }
 
+// detachTimeout bounds the extra effort detachAll spends on a thread that is seized but
+// still running (T28).
+const detachTimeout = 500 * time.Millisecond
+
+// detachAll releases every thread we seized. The kernel only accepts PTRACE_DETACH from a
+// ptrace-stop, so a thread we seized but never managed to stop answers ESRCH; such a
+// thread is nudged with PTRACE_INTERRUPT and given a short grace period to report a stop
+// before we retry (T28). A thread that is simply gone also answers ESRCH, which is not an
+// error worth reporting.
 func (p *ptracer) detachAll() error {
 	var firstErr error
 	for _, tid := range p.tids {
-		if err := p.sys.PtraceDetach(tid); err != nil && !errors.Is(err, unix.ESRCH) {
-			if firstErr == nil {
-				firstErr = err
-			}
+		err := p.sys.PtraceDetach(tid)
+		if errors.Is(err, unix.ESRCH) {
+			err = p.detachRunningThread(tid)
+		}
+		if err != nil && !errors.Is(err, unix.ESRCH) && firstErr == nil {
+			firstErr = err
 		}
 	}
 	p.tids = nil
@@ -198,7 +246,29 @@ func (p *ptracer) detachAll() error {
 	return firstErr
 }
 
-// precheck runs cheap diagnostics before PTRACE_ATTACH (T31) so that the usual failure
+// detachRunningThread stops a seized-but-running thread and detaches it.
+func (p *ptracer) detachRunningThread(tid int) error {
+	if err := p.sys.PtraceInterrupt(tid); err != nil {
+		return err
+	}
+	saved := p.waitTimeout
+	if saved <= 0 || saved > detachTimeout {
+		p.waitTimeout = detachTimeout
+	}
+	err := p.waitOn(tid, func(status unix.WaitStatus) error {
+		if status.Stopped() {
+			return nil
+		}
+		return statusError(status)
+	})
+	p.waitTimeout = saved
+	if err != nil {
+		return err
+	}
+	return p.sys.PtraceDetach(tid)
+}
+
+// precheck runs cheap diagnostics before PTRACE_SEIZE (T31) so that the usual failure
 // modes stop with an actionable reason instead of a bare EPERM/ESRCH: the process is
 // gone, it is a zombie, or another tracer already owns it.
 func (p *ptracer) precheck() error {
@@ -207,7 +277,7 @@ func (p *ptracer) precheck() error {
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) {
 			return fmt.Errorf("process %d does not exist", p.pid)
 		}
-		// An unreadable status proves nothing about traceability, so let the attach
+		// An unreadable status proves nothing about traceability, so let the seize
 		// itself decide rather than rejecting a possibly valid target.
 		return nil
 	}
@@ -219,12 +289,19 @@ func (p *ptracer) precheck() error {
 			return fmt.Errorf("process %d is already traced by pid %d; stop the other debugger first", p.pid, tracer)
 		}
 	}
+	// T41: a process that is job-control stopped (State "T") and not traced by anyone else
+	// is stopped by an external SIGSTOP. We can seize and stop it, but the kernel will
+	// bounce every PTRACE_CONT back into the group-stop until the job-control stop is
+	// lifted with SIGCONT. Remember it so the hijack can lift it and Detach can restore it.
+	if state, ok := procStatusField(data, "State"); ok && strings.HasPrefix(state, "T") {
+		p.jobStopped = true
+	}
 	return nil
 }
 
-// annotateAttachError explains a raw PTRACE_ATTACH failure (T31). The original errno is
-// always wrapped, so callers can still match it with errors.Is.
-func (p *ptracer) annotateAttachError(tid int, err error) error {
+// annotatePtraceError explains a raw PTRACE_SEIZE / PTRACE_INTERRUPT failure (T31). The
+// original errno is always wrapped, so callers can still match it with errors.Is.
+func (p *ptracer) annotatePtraceError(tid int, err error) error {
 	switch {
 	case errors.Is(err, unix.EPERM):
 		scope, scopeErr := p.sys.ReadPtraceScope()
@@ -295,6 +372,35 @@ func (p *ptracer) MmapExec(size int) (uintptr, error) {
 	return uintptr(ret), nil
 }
 
+// Unmap releases a region previously allocated by MmapExec (T42). Injection allocates one
+// region for the library path and one for the shellcode; without releasing them every
+// injection would leave two anonymous rwxp mappings behind in the target — a leak that
+// grows with each run, and executable memory we never needed to keep. The size is rounded
+// up the same way MmapExec rounds it, so the whole region is released.
+func (p *ptracer) Unmap(addr uintptr, size int) error {
+	if !p.attached {
+		return errors.New("not attached")
+	}
+	if size <= 0 {
+		return errors.New("invalid munmap size: must be positive")
+	}
+	aligned := uint64((size + pageSize - 1) &^ (pageSize - 1))
+
+	ret, err := p.remoteSyscall(unix.SYS_MUNMAP, [6]uint64{
+		uint64(addr),
+		aligned,
+		0, 0, 0, 0,
+	})
+	if err != nil {
+		return err
+	}
+	// munmap returns 0 on success and -errno otherwise.
+	if isSyscallError(ret) {
+		return fmt.Errorf("remote munmap of 0x%x failed: %w", addr, syscallErrno(ret))
+	}
+	return nil
+}
+
 // WriteMem writes data into the target's memory (T19: a short write is an error).
 func (p *ptracer) WriteMem(addr uintptr, data []byte) error {
 	if len(data) == 0 {
@@ -358,6 +464,9 @@ func (p *ptracer) RunShellcode(addr uintptr, arg uintptr) (uint64, error) {
 		return 0, fmt.Errorf("cont: %w", err)
 	}
 	if err := p.waitTrap(); err != nil {
+		if isWaitTimeout(err) {
+			_ = p.regainControl()
+		}
 		_ = p.sys.PtraceSetRegs(p.pid, &orig)
 		return 0, err
 	}
@@ -371,6 +480,33 @@ func (p *ptracer) RunShellcode(addr uintptr, arg uintptr) (uint64, error) {
 		return 0, fmt.Errorf("restore regs: %w", err)
 	}
 	return res.Rax, nil
+}
+
+// regainControlTimeout bounds the recovery attempt after a hijack that never trapped.
+const regainControlTimeout = 2 * time.Second
+
+// regainControl is the safety net for a hijack that never came back (T28). When the
+// injected code wedges — a loop, a dlopen that blocks on a lock held by another thread —
+// the target is left executing our RIP with its own registers restored afterwards, which
+// is a corrupt process. PTRACE_INTERRUPT pulls it back into a group-stop so the caller can
+// write the saved registers back and detach. Best-effort: whatever it returns, the caller
+// still tries to restore the registers.
+func (p *ptracer) regainControl() error {
+	if err := p.sys.PtraceInterrupt(p.pid); err != nil {
+		return fmt.Errorf("interrupt after timeout: %w", err)
+	}
+	saved := p.waitTimeout
+	if saved <= 0 || saved > regainControlTimeout {
+		p.waitTimeout = regainControlTimeout
+	}
+	err := p.waitOn(p.pid, func(status unix.WaitStatus) error {
+		if status.Stopped() {
+			return nil
+		}
+		return statusError(status)
+	})
+	p.waitTimeout = saved
+	return err
 }
 
 // remoteSyscall sets up a syscall in the target via a temporary "syscall; int3" gate
@@ -406,6 +542,9 @@ func (p *ptracer) remoteSyscall(num uintptr, args [6]uint64) (uint64, error) {
 		return 0, fmt.Errorf("cont: %w", err)
 	}
 	if err := p.waitTrap(); err != nil {
+		if isWaitTimeout(err) {
+			_ = p.regainControl()
+		}
 		_ = p.sys.PtraceSetRegs(p.pid, &orig)
 		return 0, err
 	}
@@ -478,25 +617,142 @@ func parseExecAddr(mapsData string) (uintptr, error) {
 	return 0, errors.New("no executable (r-xp) mapping found in target")
 }
 
-// waitStop waits for a thread to enter a group-stop (SIGSTOP after ATTACH, T9).
-func (p *ptracer) waitStop(tid int) error {
-	return p.wait(func(status unix.WaitStatus) error {
-		if status.Stopped() {
-			return nil
+// mapping is one line of /proc/<pid>/maps.
+type mapping struct {
+	start    uintptr
+	end      uintptr
+	perms    string
+	pathname string
+}
+
+// parseMappings splits maps content into entries. Lines that cannot be parsed (the
+// pseudo-regions whose format carries no pathname) are skipped.
+func parseMappings(mapsData string) []mapping {
+	var out []mapping
+	for _, line := range strings.Split(mapsData, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
 		}
-		return statusError(status)
+		var m mapping
+		if _, err := fmt.Sscanf(fields[0], "%x-%x", &m.start, &m.end); err != nil {
+			continue
+		}
+		m.perms = fields[1]
+		if len(fields) >= 6 {
+			m.pathname = fields[5]
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// mappingsWithPerms returns the entries whose permission string is exactly perms.
+func mappingsWithPerms(mapsData, perms string) []mapping {
+	var out []mapping
+	for _, m := range parseMappings(mapsData) {
+		if m.perms == perms {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// waitGroupStop waits for tid to enter a ptrace group-stop (T9/T28): either the stop our
+// PTRACE_INTERRUPT produced (reported as SIGTRAP carrying PTRACE_EVENT_STOP) or the
+// SIGSTOP group-stop of a thread that was already job-control stopped when we seized it.
+//
+// Before the interrupt lands a thread keeps reporting its own signals. Those are
+// signal-delivery-stops, not the stop being waited for, so the signal is handed back with
+// PTRACE_CONT and the wait continues: nothing pending is silently dropped, and a thread
+// that is merely delivering a signal is never mistaken for a stopped one.
+func (p *ptracer) waitGroupStop(tid int) error {
+	return p.waitOn(tid, func(status unix.WaitStatus) error {
+		switch {
+		case isGroupStop(status):
+			return nil
+		case status.Stopped():
+			return reinjectSignal{sig: int(status.StopSignal())}
+		default:
+			return statusError(status)
+		}
 	})
 }
 
-// waitTrap waits for the leader to trap on int3 (SIGTRAP), distinguishing an unexpected
-// exit or fatal signal from a genuine trap (T18).
+// waitTrap waits for the hijacked leader to hit the shellcode's trailing int3, which is a
+// SIGTRAP signal-delivery-stop. A group-stop is rejected on purpose (T28): under the seize
+// model WSTOPSIG reads SIGTRAP for "this thread is stopped" as well, and accepting it
+// would make us read the registers of a thread that never ran the shellcode. An
+// unexpected exit or fatal signal is reported distinctly (T18).
+//
+// T41: when the target was externally SIGSTOP'ed, every PTRACE_CONT bounces it back into a
+// group-stop until the job-control stop is lifted. For that case the group-stop is not an
+// error but a signal to send SIGCONT and resume, and the SIGCONT we inject then surfaces as
+// its own signal-delivery-stop that must be handed back so the thread runs the shellcode.
 func (p *ptracer) waitTrap() error {
-	return p.wait(func(status unix.WaitStatus) error {
-		if status.Stopped() && status.StopSignal() == unix.SIGTRAP {
+	// T41: a job-control stop is lifted once. The first group-stop the hijacked thread
+	// reports is the kernel bouncing it back into the stop, so we send SIGCONT. The
+	// wake then surfaces as further group-stops and a SIGCONT signal-delivery-stop; those
+	// must only be resumed with PTRACE_CONT(0), never re-lifted, or the SIGCONT storm
+	// keeps the thread cycling in group-stop forever.
+	lifted := false
+	return p.waitOn(p.pid, func(status unix.WaitStatus) error {
+		switch {
+		case status.Stopped() && status.StopSignal() == unix.SIGTRAP && !isGroupStop(status):
 			return nil
+		case p.jobStopped && isGroupStop(status):
+			if lifted {
+				return continueGroupStop{}
+			}
+			lifted = true
+			return resumeGroupStop{}
+		case p.jobStopped && status.Stopped() && status.StopSignal() == unix.SIGCONT:
+			// Suppress the SIGCONT we injected: CONT(0) drops it and resumes the thread.
+			return reinjectSignal{sig: 0}
+		default:
+			return statusError(status)
 		}
-		return statusError(status)
 	})
+}
+
+// ptraceEvent returns the PTRACE_EVENT_* code carried in the high bytes of a wait status.
+func ptraceEvent(status unix.WaitStatus) int { return int(uint32(status) >> 16) }
+
+// isGroupStop reports a ptrace group-stop. Both stops of the seize model carry
+// PTRACE_EVENT_STOP: the one generated by PTRACE_INTERRUPT (SIGTRAP) and the SIGSTOP
+// group-stop of an already-stopped target. A plain signal-delivery-stop carries no event
+// bits — that is also how PTRACE_ATTACH reported its injected SIGSTOP, which is why the
+// event and not the signal number is what identifies a stop we caused ourselves.
+func isGroupStop(status unix.WaitStatus) bool {
+	return status.Stopped() && ptraceEvent(status) == unix.PTRACE_EVENT_STOP
+}
+
+// reinjectSignal is returned by a wait condition to tell waitOn to hand the signal back to
+// the thread and keep waiting for the event it is actually looking for.
+type reinjectSignal struct{ sig int }
+
+func (r reinjectSignal) Error() string {
+	return fmt.Sprintf("signal %v delivered; resuming", unix.Signal(r.sig))
+}
+
+// resumeGroupStop is returned by a wait condition when the thread is bouncing into a
+// group-stop due to an external job-control stop (T41). waitOn responds by sending
+// SIGCONT to the target (lifting the job stop) and then PTRACE_CONT(0), then keeps
+// waiting for the real event.
+type resumeGroupStop struct{}
+
+func (resumeGroupStop) Error() string {
+	return "external job-control stop; lifting with SIGCONT"
+}
+
+// continueGroupStop is returned by a wait condition when the thread reports a
+// "group-stop ended" notification (PTRACE_EVENT_STOP carrying SIGTRAP after a SIGCONT
+// wake, T41). Unlike resumeGroupStop, no SIGCONT is sent — the job-control stop is
+// already lifted; we simply PTRACE_CONT(0) and keep waiting for the real trap.
+type continueGroupStop struct{}
+
+func (continueGroupStop) Error() string {
+	return "group-stop ended; continuing"
 }
 
 // Polling bounds for the non-blocking wait loop (T17).
@@ -505,13 +761,19 @@ const (
 	waitPollMaxInterval = 2 * time.Millisecond
 )
 
-// wait polls Wait4 for the leader/tid until cond is satisfied, EINTR retries are
-// exhausted, or the configured wait timeout expires (T17). WNOHANG is used on purpose: a
-// target that never reports the expected event (shellcode that loops instead of hitting
-// the trailing int3, a wedged remote syscall) then yields a timeout error rather than
-// hanging the tracer forever in an uninterruptible blocking wait. A waitTimeout <= 0
-// restores the classic blocking behaviour.
-func (p *ptracer) wait(cond func(unix.WaitStatus) error) error {
+// waitOn polls Wait4 for one specific tid until cond is satisfied, cond asks for a signal
+// to be reinjected, or the configured wait timeout expires (T17).
+//
+// Waiting on the tid rather than on the process leader is what makes a multi-threaded
+// target work (T40): a thread's stop status can only be reaped by a wait on that tid, so
+// waiting for the leader while a *different* LWP is expected to stop just spins until the
+// timeout fires.
+//
+// WNOHANG is used on purpose: a target that never reports the expected event (shellcode
+// that loops instead of hitting the trailing int3, a wedged remote syscall) then yields a
+// timeout error rather than hanging the tracer forever in an uninterruptible blocking
+// wait. A waitTimeout <= 0 restores the classic blocking behaviour.
+func (p *ptracer) waitOn(tid int, cond func(unix.WaitStatus) error) error {
 	var status unix.WaitStatus
 	var deadline time.Time
 	timed := p.waitTimeout > 0
@@ -529,11 +791,11 @@ func (p *ptracer) wait(cond func(unix.WaitStatus) error) error {
 		if timed {
 			options = unix.WNOHANG
 		}
-		pid, err := p.sys.Wait4(p.pid, &status, options, nil)
+		pid, err := p.sys.Wait4(tid, &status, options, nil)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				if timedOut() {
-					return p.waitTimeoutError()
+					return newWaitTimeoutError(tid, p.waitTimeout)
 				}
 				continue
 			}
@@ -542,7 +804,7 @@ func (p *ptracer) wait(cond func(unix.WaitStatus) error) error {
 		if pid == 0 {
 			// WNOHANG: nothing changed state yet.
 			if timedOut() {
-				return p.waitTimeoutError()
+				return newWaitTimeoutError(tid, p.waitTimeout)
 			}
 			time.Sleep(interval)
 			if interval < waitPollMaxInterval {
@@ -553,12 +815,56 @@ func (p *ptracer) wait(cond func(unix.WaitStatus) error) error {
 			}
 			continue
 		}
-		return cond(status)
+		err = cond(status)
+		var rj reinjectSignal
+		if errors.As(err, &rj) {
+			if err := p.sys.PtraceCont(tid, rj.sig); err != nil {
+				return fmt.Errorf("resume tid %d with signal %v: %w", tid, unix.Signal(rj.sig), err)
+			}
+			continue
+		}
+		var rg resumeGroupStop
+		if errors.As(err, &rg) {
+			// T41: lift the job-control stop and resume.
+			if err := p.sys.Kill(p.pid, int(unix.SIGCONT)); err != nil {
+				return fmt.Errorf("lift job-control stop: %w", err)
+			}
+			if err := p.sys.PtraceCont(tid, 0); err != nil {
+				return fmt.Errorf("resume after lift: %w", err)
+			}
+			continue
+		}
+		var cg continueGroupStop
+		if errors.As(err, &cg) {
+			// T41: the job-control stop is already lifted; just resume the thread.
+			if err := p.sys.PtraceCont(tid, 0); err != nil {
+				return fmt.Errorf("resume after group-stop: %w", err)
+			}
+			continue
+		}
+		return err
 	}
 }
 
-func (p *ptracer) waitTimeoutError() error {
-	return fmt.Errorf("timeout after %s waiting for pid %d to report a ptrace event; the target may be wedged inside the injected code", p.waitTimeout, p.pid)
+// waitTimeoutError marks a wait that gave up (T17). The type lets a hijack tell "the
+// target never came back" apart from "the target died", which is exactly what decides
+// whether regainControl should try to pull the tracee out of the injected code.
+type waitTimeoutError struct {
+	tid     int
+	timeout time.Duration
+}
+
+func (e *waitTimeoutError) Error() string {
+	return fmt.Sprintf("timeout after %s waiting for tid %d to report a ptrace event; the target may be wedged inside the injected code", e.timeout, e.tid)
+}
+
+func newWaitTimeoutError(tid int, timeout time.Duration) error {
+	return &waitTimeoutError{tid: tid, timeout: timeout}
+}
+
+func isWaitTimeout(err error) bool {
+	var t *waitTimeoutError
+	return errors.As(err, &t)
 }
 
 func statusError(status unix.WaitStatus) error {
@@ -567,6 +873,8 @@ func statusError(status unix.WaitStatus) error {
 		return fmt.Errorf("target exited with status %d", status.ExitStatus())
 	case status.Signaled():
 		return fmt.Errorf("target terminated by signal %v", status.Signal())
+	case isGroupStop(status):
+		return fmt.Errorf("unexpected group-stop (signal %v): the thread is stopped instead of running the injected code", status.StopSignal())
 	case status.Stopped():
 		return fmt.Errorf("unexpected stop signal %v", status.StopSignal())
 	default:
